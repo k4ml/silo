@@ -2200,6 +2200,28 @@ fn tls_identity(args: &ServeArgs) -> anyhow::Result<Option<tonic::transport::Ide
 const ACCESS_LISTEN_DEFAULT: std::net::SocketAddr =
     std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 7073);
 
+/// Binds the guest resolver's UDP socket with SO_REUSEADDR.
+///
+/// The resolver binds the wildcard address so one socket answers every
+/// sandbox's gateway, which is the per-tap address allocated when a sandbox
+/// is created. Host resolvers such as systemd-resolved (127.0.0.53:53) and
+/// dnsmasq (a bridge address) listen on specific addresses on port 53 with
+/// SO_REUSEADDR set; without it here a plain wildcard bind fails with
+/// EADDRINUSE against any of them. With it both coexist, and the kernel
+/// still delivers each specific address to its own listener.
+fn bind_dns_socket(addr: std::net::SocketAddr) -> std::io::Result<tokio::net::UdpSocket> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    tokio::net::UdpSocket::from_std(socket.into())
+}
+
 /// Refuses an Access service left on its loopback default while clients on
 /// other machines are sent to it, where every exec and file call would fail.
 /// A loopback address given outright is taken as meant, for a node reached
@@ -3010,7 +3032,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         // inspects open-mode traffic through its userspace stacks instead.
         redirect: cfg!(target_os = "linux").then(|| sandboxes.inspection_redirect()),
     });
-    match tokio::net::UdpSocket::bind(args.dns_listen).await {
+    match bind_dns_socket(args.dns_listen) {
         Ok(socket) => {
             tracing::info!(listen = %args.dns_listen, upstream = %args.dns_upstream, "dns resolver listening");
             tokio::spawn(resolver.serve(socket));
@@ -3906,5 +3928,33 @@ mod tests {
             policy.pinned_disk_mib(crate::warm::parse_shape("4x8192").unwrap().resolved()),
             Some(0)
         );
+    }
+
+    /// A host resolver bound to a specific address on port 53 (systemd-resolved,
+    /// dnsmasq on a bridge) sets SO_REUSEADDR. The wildcard resolver bind must
+    /// coexist with it instead of failing with EADDRINUSE.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dns_bind_coexists_with_a_specific_address_listener() {
+        let listener = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .unwrap();
+        listener.set_reuse_address(true).unwrap();
+        listener
+            .bind(
+                &"127.0.0.1:0"
+                    .parse::<std::net::SocketAddr>()
+                    .unwrap()
+                    .into(),
+            )
+            .unwrap();
+        let port = listener.local_addr().unwrap().as_socket().unwrap().port();
+
+        let wildcard: std::net::SocketAddr = format!("0.0.0.0:{port}").parse().unwrap();
+        let socket = bind_dns_socket(wildcard).unwrap();
+        assert_eq!(socket.local_addr().unwrap().port(), port);
     }
 }
